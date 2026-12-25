@@ -1,0 +1,43 @@
+name: Publish signed Jarvis update
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: jarvis-public-release
+jobs:
+  publish:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the signed package before publishing
+        run: |
+          python3 - <<'PY'
+          import json, os, re, hashlib, subprocess
+          from pathlib import Path
+          tag = os.environ["GITHUB_REF_NAME"]
+          assert re.fullmatch(r'v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}', tag)
+          envelope = json.loads(Path("manifest.json").read_bytes())
+          Path("key.pem").write_text("-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAbXM1Ou+SwDeI8Z/+/f6XxJnufQTLs/w77+jneMrmNY8=\n-----END PUBLIC KEY-----\n")
+          Path("payload").write_bytes(envelope["payload"].encode())
+          Path("signature").write_bytes(bytes.fromhex(envelope["signature"]))
+          subprocess.run(["openssl","pkeyutl","-verify","-pubin","-inkey","key.pem","-rawin","-in","payload","-sigfile","signature"],check=True)
+          meta = json.loads(envelope["payload"])
+          archive = Path("jarvis-app.zip").read_bytes()
+          assert "v"+meta["version"] == tag
+          assert 0 < len(archive) == meta["size"] <= 32*1024*1024
+          assert hashlib.sha256(archive).hexdigest() == meta["sha256"]
+          PY
+      - name: Publish both assets together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --json tagName --jq .tagName)
+          [[ "$latest" != "$GITHUB_REF_NAME" ]]
+          [[ "$(printf '%s\n' "$latest" "$GITHUB_REF_NAME" | sort -V | tail -1)" == "$GITHUB_REF_NAME" ]]
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "Jarvis Desktop $GITHUB_REF_NAME" --notes "Подписанное обновление приложения для совместимой сборки Jarvis Desktop. Для первой установки нужен полный Jarvis.exe." jarvis-app.zip manifest.json
